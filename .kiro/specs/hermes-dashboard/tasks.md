@@ -1,0 +1,245 @@
+# Implementation Plan: Hermes Dashboard
+
+## Overview
+
+Build a read-only FastAPI dashboard for inspecting Hermes Agent state. Single `app.py` backend reads from `~/.hermes/`, vanilla HTML/CSS/JS frontend in `static/`, no build step. Implementation follows the design document's architecture: hash-based SPA routing, CSS custom properties for theming, SQLite read-only mode, API key redaction.
+
+## Tasks
+
+- [ ] 1. Create project skeleton and dependencies
+  - [ ] 1.1 Create `requirements.txt` with fastapi, uvicorn, pyyaml
+    - Include exact or minimum versions for fastapi, uvicorn[standard], pyyaml
+    - _Requirements: 1.5, 1.6_
+  - [ ] 1.2 Create `app.py` with FastAPI app initialization, static file mounting, and root route
+    - Initialize FastAPI app
+    - Mount `/static` directory with `StaticFiles`
+    - Add `GET /` route returning `static/index.html` via `FileResponse`
+    - Implement `hermes_home()` helper reading `HERMES_HOME` env var with `~/.hermes` fallback
+    - Bind to `127.0.0.1:8787` in `if __name__ == "__main__"` block
+    - _Requirements: 1.1, 1.2, 1.3, 1.4_
+  - [ ] 1.3 Create `static/index.html` app shell
+    - Fixed sidebar (240px) with nav links: Overview, Config, Environment, Sessions, Memory, Soul, Skills, Cron Jobs
+    - Header bar with page title, "Last updated" timestamp, refresh button
+    - `<main id="content">` container
+    - Footer with "Hermes Agent Dashboard · localhost:8787"
+    - Mobile hamburger menu toggle
+    - `<meta name="color-scheme" content="dark light">`
+    - Reference `v0-generated/components/dashboard/dashboard-layout.tsx` for layout structure
+    - _Requirements: 10.1, 10.2, 10.4_
+
+- [ ] 2. Implement security middleware and status endpoint
+  - [ ] 2.1 Add origin-checking middleware to `app.py`
+    - Check `Origin` header on every request
+    - Allow requests with no Origin header (same-origin browser requests)
+    - Allow `http://127.0.0.1:*` and `http://localhost:*` origins
+    - Return 403 `{"error": "Forbidden: localhost only"}` for all other origins
+    - _Requirements: 9.10, 11.1, 11.5_
+  - [ ] 2.2 Implement `GET /api/status` endpoint
+    - Return `hermes_home` path
+    - Check existence of each data file: config.yaml, .env, hermes_state.sqlite, MEMORY.md, USER.md, SOUL.md, skills/, cron/jobs.json
+    - Return `{hermes_home, files: {config_yaml: bool, env: bool, ...}}`
+    - _Requirements: 9.9_
+  - [ ]* 2.3 Write property test for non-localhost origin rejection
+    - **Property 12: Non-localhost origin rejection**
+    - Generate random non-localhost origin strings with Hypothesis, verify 403 response
+    - **Validates: Requirements 9.10, 11.5**
+
+- [ ] 3. Implement config and environment endpoints
+  - [ ] 3.1 Implement `read_config()` and `GET /api/config`
+    - Read and parse `config.yaml` with `yaml.safe_load()`
+    - Return parsed dict organized by sections (model, terminal, compression, memory, agent, platform_toolsets, mcp_servers, session_reset, streaming, browser, security)
+    - Include `raw_yaml` string in response
+    - Return 404 with descriptive error if file not found
+    - Return 500 with detail if YAML parse fails
+    - _Requirements: 2.1, 2.10, 9.1_
+  - [ ]* 3.2 Write property test for config parsing
+    - **Property 1: Config parsing preserves all sections**
+    - Generate random YAML dicts with Hypothesis, write to temp file, verify all top-level keys preserved
+    - **Validates: Requirements 2.1**
+  - [ ] 3.3 Implement `redact()`, `read_env()`, and `GET /api/env`
+    - `redact(value)`: return `value[:4] + "****"` if len ≥ 4, else `value + "****"` for non-empty; `""` for empty/None
+    - Parse `.env` file line-by-line: skip `#` comments and empty lines, split on first `=`
+    - Return `{variables: [{key, value (redacted), is_set}]}`
+    - Return 200 with empty list and warning if `.env` missing
+    - Never transmit unredacted values
+    - _Requirements: 3.1, 3.2, 3.3, 3.5, 3.6, 9.2, 11.2_
+  - [ ]* 3.4 Write property test for env parsing completeness
+    - **Property 2: Env file parsing extracts all key-value pairs**
+    - Generate random KEY=VALUE lines with Hypothesis, verify all keys extracted
+    - **Validates: Requirements 3.1**
+  - [ ]* 3.5 Write property test for API key redaction safety
+    - **Property 3: API key redaction safety**
+    - Generate random strings with Hypothesis, verify redact output never leaks more than 4 chars
+    - **Validates: Requirements 3.2, 3.5, 11.2**
+
+- [ ] 4. Checkpoint
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 5. Implement session endpoints
+  - [ ] 5.1 Implement `get_db()` and `GET /api/sessions`
+    - Open SQLite with `?mode=ro` URI parameter
+    - Query sessions table ordered by `started_at` DESC
+    - Support `limit` query parameter (default 50)
+    - Support `offset` query parameter for pagination
+    - Support `search` query parameter using FTS5 `messages_fts` table to find matching sessions
+    - Return `{sessions: [...], total, limit, offset}`
+    - Return 200 with empty list and warning if database missing
+    - _Requirements: 4.1, 4.6, 4.7, 4.8, 9.3, 11.3_
+  - [ ] 5.2 Implement `GET /api/sessions/{id}/messages`
+    - Query messages table for given session_id ordered by timestamp ASC
+    - Return session metadata + messages array with role, content, timestamp, tool_name
+    - Include cost info (estimated_cost_usd, actual_cost_usd) when available
+    - Return 404 if session not found
+    - _Requirements: 4.2, 4.3, 4.4, 4.5, 9.4_
+  - [ ]* 5.3 Write property test for session ordering
+    - **Property 4: Sessions ordered by started_at descending**
+    - Insert random sessions with random timestamps via Hypothesis, verify descending order
+    - **Validates: Requirements 4.1**
+  - [ ]* 5.4 Write property test for message ordering
+    - **Property 5: Messages ordered by timestamp ascending**
+    - Insert random messages with random timestamps via Hypothesis, verify ascending order
+    - **Validates: Requirements 4.3**
+  - [ ]* 5.5 Write property test for session limit parameter
+    - **Property 6: Session limit parameter caps results**
+    - Insert N sessions, request with limit L < N, verify len ≤ L
+    - **Validates: Requirements 4.6**
+  - [ ]* 5.6 Write property test for FTS search
+    - **Property 7: FTS search returns matching sessions**
+    - Insert messages with random content, search for substrings, verify matching sessions returned
+    - **Validates: Requirements 4.7**
+
+- [ ] 6. Implement memory, soul, skills, and cron endpoints
+  - [ ] 6.1 Implement `read_markdown()` and `GET /api/memory`
+    - Read MEMORY.md and USER.md raw content
+    - Return char_count and char_limit (from config.yaml memory section) for each
+    - Return `{exists: false, content: "", char_count: 0}` if files missing
+    - _Requirements: 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 9.5_
+  - [ ] 6.2 Implement `GET /api/soul`
+    - Read SOUL.md raw content
+    - Return `{exists, content, file_path}`
+    - Return `{exists: false}` if file missing
+    - _Requirements: 6.1, 6.2, 6.3, 9.6_
+  - [ ] 6.3 Implement `parse_skills()` and `GET /api/skills`
+    - Walk `skills/` directory for `SKILL.md` files
+    - Parse YAML frontmatter between `---` delimiters for name, description, category
+    - Extract category from parent directory path when not in frontmatter
+    - Return `{skills: [...], total, categories: [str]}`
+    - Return empty list if skills dir missing
+    - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 9.7_
+  - [ ] 6.4 Implement `read_cron()` and `GET /api/cron`
+    - Parse `cron/jobs.json`
+    - Return `{jobs: [{id, name, schedule, next_run, state, target, model, skills, enabled}]}`
+    - Return empty list with warning if file missing
+    - _Requirements: 8.1, 8.2, 8.3, 8.4, 8.5, 8.6, 9.8_
+  - [ ]* 6.5 Write property test for markdown round-trip
+    - **Property 8: Markdown file content round-trip with accurate character count**
+    - Generate random markdown content with Hypothesis, verify exact content and correct char_count
+    - **Validates: Requirements 5.1, 5.2, 5.3, 5.4, 6.1**
+  - [ ]* 6.6 Write property test for skills discovery
+    - **Property 9: Skills discovery and frontmatter parsing**
+    - Create random skill directories with YAML frontmatter via Hypothesis, verify all found with correct fields
+    - **Validates: Requirements 7.1, 7.2, 7.3, 7.5**
+  - [ ]* 6.7 Write property test for skill category extraction
+    - **Property 10: Skill category extraction from directory path**
+    - Create skills at `skills/<cat>/<name>/SKILL.md` without category in frontmatter, verify category from path
+    - **Validates: Requirements 7.4**
+  - [ ]* 6.8 Write property test for cron JSON round-trip
+    - **Property 11: Cron JSON round-trip**
+    - Generate random job JSON arrays with Hypothesis, verify all fields preserved
+    - **Validates: Requirements 8.1, 8.2**
+
+- [ ] 7. Checkpoint
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 8. Build frontend CSS and theming
+  - [ ] 8.1 Create `static/style.css` with CSS custom properties and layout
+    - Define light theme variables (--bg, --fg, --card, --muted, --border, --primary, --accent, --radius)
+    - Define `.dark` class overrides for dark theme
+    - Sidebar layout: fixed 240px width, full height, border-right
+    - Header bar: sticky top, backdrop blur, border-bottom
+    - Main content: flex-1, padding
+    - Card component styles matching v0 prototype
+    - Progress bar styles for memory usage
+    - Badge styles for platforms and status
+    - Table styles for sessions and skills lists
+    - Responsive breakpoints: ≥1024px sidebar visible, 768–1023px collapsed, <768px overlay
+    - Loading spinner and error card styles
+    - Reference `v0-generated/styles/globals.css` and `v0-generated/app/globals.css` for design tokens
+    - _Requirements: 10.4, 10.7_
+
+- [ ] 9. Build frontend SPA router and page renderers
+  - [ ] 9.1 Create `static/app.js` with hash-based SPA router and theme management
+    - Listen to `hashchange` events
+    - Route map: `#/` → overview, `#/config`, `#/environment`, `#/sessions`, `#/sessions/:id`, `#/memory`, `#/soul`, `#/skills`, `#/cron`
+    - Theme toggle: check localStorage, fallback to `prefers-color-scheme`, cycle system → light → dark → system
+    - Active nav link highlighting based on current hash
+    - Sidebar mobile toggle logic
+    - Shared `fetchAPI(endpoint)` helper with loading spinner and error handling
+    - Update "Last updated" timestamp after each fetch
+    - Refresh button re-fetches current section
+    - _Requirements: 10.1, 10.2, 10.3, 10.5, 10.6, 12.1, 12.3, 12.4_
+  - [ ] 9.2 Implement `renderOverview()` page
+    - Fetch `/api/status` and `/api/sessions?limit=5`
+    - Display stat cards: model, sessions count, memory usage bars, skills count, cron jobs count, terminal info, data file health checks
+    - Display recent sessions list with links to `#/sessions/:id`
+    - Reference `v0-generated/app/page.tsx` for layout
+    - _Requirements: 10.3, 12.1_
+  - [ ] 9.3 Implement `renderConfig()` page
+    - Fetch `/api/config`
+    - Display config sections as styled cards (model, terminal, compression, memory, agent, platform_toolsets, mcp_servers, etc.)
+    - Display model name prominently, provider alongside
+    - Show each section's fields as key-value pairs
+    - Reference `v0-generated/app/config/page.tsx` for layout
+    - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 10.3_
+  - [ ] 9.4 Implement `renderEnvironment()` page
+    - Fetch `/api/env`
+    - Display redacted key-value pairs
+    - Show "not set" indicator for unset keys
+    - Reference `v0-generated/app/environment/` for layout
+    - _Requirements: 3.3, 3.4, 10.3_
+  - [ ] 9.5 Implement `renderSessions()` and `renderSessionDetail()` pages
+    - Sessions list: fetch `/api/sessions`, display table with ID, platform, model, title, start time, message count, tool calls, tokens, cost
+    - Search input using `?search=` query parameter
+    - Pagination with limit/offset controls
+    - Session detail: fetch `/api/sessions/:id/messages`, display message thread with role, content, timestamp, tool_name
+    - Reference `v0-generated/app/sessions/page.tsx` and `v0-generated/app/sessions/[id]/page.tsx` for layout
+    - _Requirements: 4.2, 4.3, 4.4, 4.5, 10.3_
+  - [ ] 9.6 Implement `renderMemory()`, `renderSoul()`, `renderSkills()`, and `renderCron()` pages
+    - Memory: fetch `/api/memory`, display agent memory and user profile side-by-side with usage progress bars and char counts
+    - Soul: fetch `/api/soul`, render markdown content in readable format
+    - Skills: fetch `/api/skills`, display as table with name, category, description columns and total count
+    - Cron: fetch `/api/cron`, display jobs with state badges, schedule, target, model override, skills; visually distinguish enabled vs paused
+    - Reference corresponding `v0-generated/app/` pages for layout
+    - _Requirements: 5.3, 5.4, 6.2, 7.3, 7.5, 8.2, 8.3, 8.4, 8.5, 10.3_
+
+- [ ] 10. Checkpoint
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 11. Data freshness and final wiring
+  - [ ] 11.1 Implement per-section fresh fetch and refresh controls
+    - Ensure each navigation triggers a fresh API fetch (no client-side caching)
+    - Display "Last updated" timestamp per section after each fetch
+    - Wire refresh button to re-fetch current section's endpoint
+    - _Requirements: 12.1, 12.2, 12.3, 12.4_
+  - [ ]* 11.2 Write property test for data freshness
+    - **Property 13: Data freshness — no stale caching**
+    - Write file, request endpoint, modify file, request again, verify second response reflects updated content
+    - **Validates: Requirements 12.2**
+  - [ ]* 11.3 Write unit tests for endpoint existence and error responses
+    - Test each `/api/*` route returns 200 with expected JSON shape
+    - Test missing file scenarios return appropriate warnings/empty responses
+    - Test invalid session ID returns 404
+    - Test malformed YAML returns 500
+    - _Requirements: 9.1–9.9, 2.10, 3.6, 4.8, 5.5, 5.6, 6.3, 7.6, 8.6_
+
+- [ ] 12. Final checkpoint
+  - Ensure all tests pass, ask the user if questions arise.
+
+## Notes
+
+- Tasks marked with `*` are optional and can be skipped for faster MVP
+- Each task references specific requirements for traceability
+- Checkpoints ensure incremental validation
+- Property tests validate universal correctness properties from the design document
+- Unit tests validate specific examples and edge cases
+- The v0-generated/ folder is a visual reference only — the implementation uses vanilla HTML/CSS/JS
